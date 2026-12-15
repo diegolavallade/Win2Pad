@@ -49,6 +49,12 @@ public sealed class InputCapture : IDisposable
     private long _rawRemoteMaxDelta;
     private long _hookWheelEvents, _windowWheelEvents, _wheelSteps, _horizontalSteps;
     private long _injectedTab, _injectedAlt, _injectedGui;
+    private readonly bool _touchGestures = Environment.GetEnvironmentVariable("WIN2PAD_TOUCH_GESTURES") == "1";
+    private readonly bool _pinchShortcuts = Environment.GetEnvironmentVariable("WIN2PAD_PINCH_SHORTCUTS") == "1";
+    private readonly TouchpadGestureTracker _touchTracker = new();
+    private RawTouchpadReader? _touchReader;
+    private long _gestureActions;
+    private int _touchEpoch, _readEpoch;
     private int _centerX, _centerY;
     private int _keyboardEvents, _mouseEvents, _rearms;
     private bool _switchLatched;
@@ -111,6 +117,7 @@ public sealed class InputCapture : IDisposable
     {
         if (_passThrough == value) return;
         _passThrough = value;
+        Interlocked.Increment(ref _touchEpoch);
         ResetWheels();
         if (!value && _running) SetCursorPos(_centerX, _centerY);
         // A target change invalidates gesture state: the shake that caused it is usually still
@@ -216,17 +223,30 @@ public sealed class InputCapture : IDisposable
         _rawMouseRegistered = false;
         _rawRemoteMoves = _rawRemoteNullDeviceMoves = _hookRemoteMoves = _rawRemoteMaxDelta = 0;
         var rawWindow = RegisterRawMouse();
+        if (_touchGestures && rawWindow != IntPtr.Zero)
+        {
+            _touchReader = new RawTouchpadReader();
+            var pad = new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x05, dwFlags = RIDEV_INPUTSINK, hwndTarget = rawWindow };
+            if (!RegisterRawInputDevices([pad], 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
+                Log?.Invoke($"  [touchpad] registration failed (err {Marshal.GetLastWin32Error()})");
+            else Log?.Invoke("  [touchpad] raw contact registration succeeded");
+        }
         Log?.Invoke($"  [pointer] {(_rawPointerRequested && _rawMouseRegistered ? "experimental raw relative" : "legacy hook")} motion");
 
         int result;
         while ((result = GetMessage(out var message, IntPtr.Zero, 0, 0)) > 0)
         {
-            if (message.message == WM_INPUT) HandleRawInput(message.lParam);
+            if (message.message == WM_INPUT)
+            {
+                if (_touchReader is not null && HandleTouchpadInput(message.lParam)) { }
+                else HandleRawInput(message.lParam);
+            }
             TranslateMessage(ref message);
             DispatchMessage(ref message);
         }
 
         if (rawWindow != IntPtr.Zero) DestroyWindow(rawWindow);
+        if (_touchReader is not null) Log?.Invoke($"  [touchpad] {_touchReader}; actions={_gestureActions}");
 
         if (Verbose)
             Log?.Invoke($"  [hook] message loop exited ({result}), keyboard events={_keyboardEvents}, mouse events={_mouseEvents}, rearms={_rearms}");
@@ -245,7 +265,8 @@ public sealed class InputCapture : IDisposable
                 $"local mouse: {localMouseTiming}",
                 $"remote keyboard: {remoteKeyboardTiming}",
                 $"remote mouse: {remoteMouseTiming}",
-                $"pointer mode: {(_rawPointerRequested && _rawMouseRegistered ? "raw" : "legacy")}; hook moves={_hookRemoteMoves}; raw moves={_rawRemoteMoves}; raw null-device moves={_rawRemoteNullDeviceMoves}; raw max axis delta={_rawRemoteMaxDelta}"
+                $"pointer mode: {(_rawPointerRequested && _rawMouseRegistered ? "raw" : "legacy")}; hook moves={_hookRemoteMoves}; raw moves={_rawRemoteMoves}; raw null-device moves={_rawRemoteNullDeviceMoves}; raw max axis delta={_rawRemoteMaxDelta}",
+                $"touchpad: {_touchReader}; actions={_gestureActions}"
             };
             foreach (var line in summary) Log?.Invoke($"  [input timing] {line}");
             try
@@ -621,6 +642,25 @@ public sealed class InputCapture : IDisposable
     }
 
     public string WheelDiagnostics => $"hook wheel events={Interlocked.Read(ref _hookWheelEvents)}; window wheel events={Interlocked.Read(ref _windowWheelEvents)}; absolute vertical steps={Interlocked.Read(ref _wheelSteps)}; absolute horizontal steps={Interlocked.Read(ref _horizontalSteps)}; injected shortcut downs Tab={Interlocked.Read(ref _injectedTab)} Alt={Interlocked.Read(ref _injectedAlt)} GUI={Interlocked.Read(ref _injectedGui)}";
+
+    private bool HandleTouchpadInput(IntPtr handle)
+    {
+        var epoch = Volatile.Read(ref _touchEpoch);
+        if (epoch != _readEpoch) { _touchTracker.Reset(); _readEpoch = epoch; }
+        return _touchReader!.Read(handle, contacts =>
+        {
+            if (_passThrough || epoch != Volatile.Read(ref _touchEpoch)) { _touchTracker.Reset(); return; }
+            var action = _touchTracker.Feed(contacts, Environment.TickCount64, _pinchShortcuts);
+            if (action == TouchGesture.None || _pressedUsages.Count != 0 || CurrentModifiers() != KeyModifiers.None) return;
+            if (_passThrough || epoch != Volatile.Read(ref _touchEpoch)) return;
+            var shortcut = TouchpadGestureTracker.Shortcut(action);
+            // Only the hook thread produces these pairs. The normal report pump delivers them in order.
+            KeyboardReport?.Invoke(shortcut.Modifiers, shortcut.Keys);
+            KeyboardReport?.Invoke(KeyModifiers.None, []);
+            _gestureActions++;
+            Log?.Invoke($"  [touchpad] {action}");
+        });
+    }
 
     private unsafe void HandleRawInput(IntPtr handle)
     {
