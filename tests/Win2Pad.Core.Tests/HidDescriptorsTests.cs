@@ -81,11 +81,12 @@ public class HidDescriptorsTests
             HidReports.Keyboard(KeyModifiers.None).Length);
     }
 
-    /// <summary>Buttons+padding (8 bits) + X,Y (16 bits each) + wheel (8 bits) = 6 bytes.</summary>
+    /// <summary>Buttons+padding (8 bits) + X,Y (16 bits each) + two wheels (8 bits each) = 7 bytes.</summary>
     [Fact]
     public void Mouse_report_length_matches_the_descriptor()
     {
-        Assert.Equal(6, HidReports.MouseReportLength);
+        Assert.Equal(7, HidReports.MouseReportLength);
+        Assert.True(IndexOfTriple(HidDescriptors.ReportMapValue, 0x0A, 0x38, 0x02) >= 0, "AC Pan missing");
         Assert.Equal(HidReports.MouseReportLength,
             HidReports.Mouse(MouseButtons.None, 0, 0, 0).Length);
     }

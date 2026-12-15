@@ -12,11 +12,11 @@ internal sealed class ScrollCaptureWindow : Forms.Form
 {
     private const int MouseWheel = 0x020A, MouseHWheel = 0x020E;
     private const int PointerWheel = 0x024E, PointerHWheel = 0x024F;
-    private readonly Action<short> _wheel;
+    private readonly Action<short, bool> _wheel;
     private readonly Action _exit;
     private IntPtr _previousForeground;
 
-    public ScrollCaptureWindow(Action<short> wheel, Action exit)
+    public ScrollCaptureWindow(Action<short, bool> wheel, Action exit)
     {
         _wheel = wheel;
         _exit = exit;
@@ -50,13 +50,11 @@ internal sealed class ScrollCaptureWindow : Forms.Form
 
     protected override void WndProc(ref Forms.Message m)
     {
-        if (m.Msg is MouseWheel or PointerWheel)
+        if (m.Msg is MouseWheel or PointerWheel or MouseHWheel or PointerHWheel)
         {
-            _wheel(unchecked((short)((long)m.WParam >> 16)));
+            _wheel(unchecked((short)((long)m.WParam >> 16)), m.Msg is MouseHWheel or PointerHWheel);
             return;
         }
-        // The current HID descriptor has no horizontal wheel. Do not leak it to Windows.
-        if (m.Msg is MouseHWheel or PointerHWheel) return;
         base.WndProc(ref m);
     }
 

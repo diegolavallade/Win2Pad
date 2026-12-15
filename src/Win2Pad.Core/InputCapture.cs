@@ -25,7 +25,7 @@ public sealed class InputCapture : IDisposable
     private const int WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205;
     private const int WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208;
-    private const int WM_MOUSEWHEEL = 0x020A;
+    private const int WM_MOUSEWHEEL = 0x020A, WM_MOUSEHWHEEL = 0x020E;
 
     private readonly HashSet<byte> _pressedUsages = [];
     private readonly HashSet<int> _pressedVirtualKeys = [];
@@ -39,12 +39,16 @@ public sealed class InputCapture : IDisposable
     private MouseButtons _buttons;
     private MouseButtons _localButtons;
     private readonly WheelDeltaAccumulator _verticalWheel = new();
+    private readonly WheelDeltaAccumulator _horizontalWheel = new();
+    private readonly WheelDeltaAccumulator _windowVertical = new(WheelDeltaAccumulator.WindowUnits(Environment.GetEnvironmentVariable("WIN2PAD_TOUCHPAD_SCROLL_UNITS")));
+    private readonly WheelDeltaAccumulator _windowHorizontal = new(WheelDeltaAccumulator.WindowUnits(Environment.GetEnvironmentVariable("WIN2PAD_TOUCHPAD_SCROLL_UNITS")));
     // Experimental, opt-in: use relative Raw Input for motion, hooks for suppression/buttons/wheel.
     private readonly bool _rawPointerRequested = Environment.GetEnvironmentVariable("WIN2PAD_RAW_POINTER") == "1";
     private bool _rawMouseRegistered;
     private long _rawRemoteMoves, _rawRemoteNullDeviceMoves, _hookRemoteMoves;
     private long _rawRemoteMaxDelta;
-    private long _hookWheelEvents, _windowWheelEvents, _wheelSteps;
+    private long _hookWheelEvents, _windowWheelEvents, _wheelSteps, _horizontalSteps;
+    private long _injectedTab, _injectedAlt, _injectedGui;
     private int _centerX, _centerY;
     private int _keyboardEvents, _mouseEvents, _rearms;
     private bool _switchLatched;
@@ -74,6 +78,7 @@ public sealed class InputCapture : IDisposable
     public event Action<ushort>? ConsumerReport;
 
     public event Action<MouseButtons, int, int, int>? MouseReport;
+    public event Action<MouseButtons, int>? HorizontalWheelReport;
     public event Action? SwitchHostRequested;
     public event Action? StopRequested;
     public event Action? PassThroughChanged;
@@ -106,7 +111,7 @@ public sealed class InputCapture : IDisposable
     {
         if (_passThrough == value) return;
         _passThrough = value;
-        _verticalWheel.Reset();
+        ResetWheels();
         if (!value && _running) SetCursorPos(_centerX, _centerY);
         // A target change invalidates gesture state: the shake that caused it is usually still
         // being performed, and local deltas need a fresh reference point either way.
@@ -138,7 +143,7 @@ public sealed class InputCapture : IDisposable
     public void Start()
     {
         if (_running) return;
-        _verticalWheel.Reset();
+        ResetWheels();
         _running = true;
 
         // The hook reports physical pixels, but GetSystemMetrics/SetCursorPos are virtualised for a
@@ -326,6 +331,13 @@ public sealed class InputCapture : IDisposable
         var message = (int)wParam;
         var isDown = message is WM_KEYDOWN or WM_SYSKEYDOWN;
         var virtualKey = (int)data.vkCode;
+        // Count only injected shortcut modifier/Tab key-downs, not key contents.
+        if (!_passThrough && isDown && (data.flags & 0x10) != 0)
+        {
+            if (virtualKey == 0x09) Interlocked.Increment(ref _injectedTab);
+            if (virtualKey is 0x12 or 0xA4 or 0xA5) Interlocked.Increment(ref _injectedAlt);
+            if (virtualKey is 0x5B or 0x5C) Interlocked.Increment(ref _injectedGui);
+        }
         return HandleKeyboardEvent(virtualKey, isDown, data.scanCode, (data.flags & LLKHF_EXTENDED) != 0)
             ? (IntPtr)1
             : CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
@@ -544,8 +556,9 @@ public sealed class InputCapture : IDisposable
                 break;
 
             case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
                 Interlocked.Increment(ref _hookWheelEvents);
-                ForwardVerticalWheel((short)((data.mouseData >> 16) & 0xFFFF));
+                ForwardWheel((short)((data.mouseData >> 16) & 0xFFFF), message == WM_MOUSEHWHEEL, false);
                 break;
         }
 
@@ -573,23 +586,41 @@ public sealed class InputCapture : IDisposable
     }
 
     /// <summary>Receives wheel messages delivered directly to the desktop capture window.</summary>
-    public void ForwardWindowWheel(short delta)
+    public void ForwardWindowWheel(short delta, bool horizontal)
     {
         if (!_running || _passThrough) return;
         Interlocked.Increment(ref _windowWheelEvents);
-        ForwardVerticalWheel(delta);
+        ForwardWheel(delta, horizontal, true);
     }
 
-    private void ForwardVerticalWheel(short delta)
+    private void ResetWheels()
+    {
+        _verticalWheel.Reset();
+        _horizontalWheel.Reset();
+        _windowVertical.Reset();
+        _windowHorizontal.Reset();
+    }
+
+    private void ForwardWheel(short delta, bool horizontal, bool window)
     {
         if (_passThrough) return;
-        var steps = _verticalWheel.Add(delta);
+        var accumulator = window ? (horizontal ? _windowHorizontal : _windowVertical)
+                                 : (horizontal ? _horizontalWheel : _verticalWheel);
+        var steps = accumulator.Add(delta);
         if (steps == 0 || _passThrough) return;
-        Interlocked.Add(ref _wheelSteps, Math.Abs(steps));
-        MouseReport?.Invoke(_buttons, 0, 0, steps);
+        if (horizontal)
+        {
+            Interlocked.Add(ref _horizontalSteps, Math.Abs(steps));
+            HorizontalWheelReport?.Invoke(_buttons, steps);
+        }
+        else
+        {
+            Interlocked.Add(ref _wheelSteps, Math.Abs(steps));
+            MouseReport?.Invoke(_buttons, 0, 0, steps);
+        }
     }
 
-    public string WheelDiagnostics => $"hook wheel events={Interlocked.Read(ref _hookWheelEvents)}; window wheel events={Interlocked.Read(ref _windowWheelEvents)}; absolute wheel steps={Interlocked.Read(ref _wheelSteps)}";
+    public string WheelDiagnostics => $"hook wheel events={Interlocked.Read(ref _hookWheelEvents)}; window wheel events={Interlocked.Read(ref _windowWheelEvents)}; absolute vertical steps={Interlocked.Read(ref _wheelSteps)}; absolute horizontal steps={Interlocked.Read(ref _horizontalSteps)}; injected shortcut downs Tab={Interlocked.Read(ref _injectedTab)} Alt={Interlocked.Read(ref _injectedAlt)} GUI={Interlocked.Read(ref _injectedGui)}";
 
     private unsafe void HandleRawInput(IntPtr handle)
     {

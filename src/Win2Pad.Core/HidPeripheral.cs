@@ -632,9 +632,9 @@ public sealed class HidPeripheral : IAsyncDisposable
         return NotifyAsync(_consumerInput, _lastConsumerReport);
     }
 
-    public Task SendMouseAsync(MouseButtons buttons, int dx, int dy, int wheel)
+    public Task SendMouseAsync(MouseButtons buttons, int dx, int dy, int wheel, int horizontalWheel = 0)
     {
-        _lastMouseReport = HidReports.Mouse(buttons, dx, dy, wheel);
+        _lastMouseReport = HidReports.Mouse(buttons, dx, dy, wheel, horizontalWheel);
         return NotifyAsync(_mouseInput, _lastMouseReport);
     }
 

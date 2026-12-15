@@ -43,7 +43,7 @@ public enum LockKeys : byte
 public static class HidReports
 {
     public const int KeyboardReportLength = 8;
-    public const int MouseReportLength    = 6;
+    public const int MouseReportLength    = 7;
     public const int ConsumerReportLength = 2;
 
     /// <summary>A Consumer Control report: one usage held, or 0 for none.</summary>
@@ -60,7 +60,7 @@ public static class HidReports
 
     public static byte[] KeyboardRelease() => new byte[KeyboardReportLength];
 
-    public static byte[] Mouse(MouseButtons buttons, int dx, int dy, int wheel)
+    public static byte[] Mouse(MouseButtons buttons, int dx, int dy, int wheel, int horizontalWheel = 0)
     {
         var x = (short)Math.Clamp(dx, -32767, 32767);
         var y = (short)Math.Clamp(dy, -32767, 32767);
@@ -69,7 +69,8 @@ public static class HidReports
             (byte)buttons,
             (byte)(x & 0xFF), (byte)((x >> 8) & 0xFF),
             (byte)(y & 0xFF), (byte)((y >> 8) & 0xFF),
-            unchecked((byte)(sbyte)Math.Clamp(wheel, -127, 127))
+            unchecked((byte)(sbyte)Math.Clamp(wheel, -127, 127)),
+            unchecked((byte)(sbyte)Math.Clamp(horizontalWheel, -127, 127))
         ];
     }
 
