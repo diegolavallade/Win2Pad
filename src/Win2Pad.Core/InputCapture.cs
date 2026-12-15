@@ -39,6 +39,11 @@ public sealed class InputCapture : IDisposable
     private MouseButtons _buttons;
     private MouseButtons _localButtons;
     private readonly WheelDeltaAccumulator _verticalWheel = new();
+    // Experimental, opt-in: use relative Raw Input for motion, hooks for suppression/buttons/wheel.
+    private readonly bool _rawPointerRequested = Environment.GetEnvironmentVariable("WIN2PAD_RAW_POINTER") == "1";
+    private bool _rawMouseRegistered;
+    private long _rawRemoteMoves, _rawRemoteNullDeviceMoves, _hookRemoteMoves;
+    private long _rawRemoteMaxDelta;
     private int _centerX, _centerY;
     private int _keyboardEvents, _mouseEvents, _rearms;
     private bool _switchLatched;
@@ -200,7 +205,10 @@ public sealed class InputCapture : IDisposable
         _winEventHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero,
             _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+        _rawMouseRegistered = false;
+        _rawRemoteMoves = _rawRemoteNullDeviceMoves = _hookRemoteMoves = _rawRemoteMaxDelta = 0;
         var rawWindow = RegisterRawMouse();
+        Log?.Invoke($"  [pointer] {(_rawPointerRequested && _rawMouseRegistered ? "experimental raw relative" : "legacy hook")} motion");
 
         int result;
         while ((result = GetMessage(out var message, IntPtr.Zero, 0, 0)) > 0)
@@ -228,7 +236,8 @@ public sealed class InputCapture : IDisposable
                 $"local keyboard: {localKeyboardTiming}",
                 $"local mouse: {localMouseTiming}",
                 $"remote keyboard: {remoteKeyboardTiming}",
-                $"remote mouse: {remoteMouseTiming}"
+                $"remote mouse: {remoteMouseTiming}",
+                $"pointer mode: {(_rawPointerRequested && _rawMouseRegistered ? "raw" : "legacy")}; hook moves={_hookRemoteMoves}; raw moves={_rawRemoteMoves}; raw null-device moves={_rawRemoteNullDeviceMoves}; raw max axis delta={_rawRemoteMaxDelta}"
             };
             foreach (var line in summary) Log?.Invoke($"  [input timing] {line}");
             try
@@ -512,6 +521,9 @@ public sealed class InputCapture : IDisposable
         switch ((int)wParam)
         {
             case WM_MOUSEMOVE:
+                _hookRemoteMoves++;
+                // In raw mode the hook only suppresses local motion; do not also send or warp it.
+                if (_rawPointerRequested && _rawMouseRegistered) break;
                 var dx = data.pt.x - _centerX;
                 var dy = data.pt.y - _centerY;
                 if (dx != 0 || dy != 0)
@@ -553,30 +565,49 @@ public sealed class InputCapture : IDisposable
         }
 
         var device = new RAWINPUTDEVICE { usUsagePage = 0x01, usUsage = 0x02, dwFlags = RIDEV_INPUTSINK, hwndTarget = window };
-        if (!RegisterRawInputDevices([device], 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
-            Log?.Invoke($"  [raw] could not register for raw mouse input (err {Marshal.GetLastWin32Error()}); edge switching is off");
+        _rawMouseRegistered = RegisterRawInputDevices([device], 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+        if (!_rawMouseRegistered)
+            Log?.Invoke($"  [raw] could not register for raw mouse input (err {Marshal.GetLastWin32Error()}); using legacy pointer motion");
         return window;
     }
 
     private unsafe void HandleRawInput(IntPtr handle)
     {
-        if (!_passThrough || LocalPointerMoved is null) return;
+        var remoteRaw = !_passThrough && _rawPointerRequested && _rawMouseRegistered;
+        if (!remoteRaw && (!_passThrough || LocalPointerMoved is null)) return;
 
         var headerSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
         var buffer = stackalloc byte[64];
         var size = 64u;
-        if (GetRawInputData(handle, RID_INPUT, (IntPtr)buffer, ref size, headerSize) == unchecked((uint)-1)) return;
+        var read = GetRawInputData(handle, RID_INPUT, (IntPtr)buffer, ref size, headerSize);
+        if (read == unchecked((uint)-1) || read < headerSize + 24) return;
 
         var header = *(RAWINPUTHEADER*)buffer;
-        // hDevice is null for input injected by software (remote desktop, automation, our own moves).
-        if (header.dwType != RIM_TYPEMOUSE || header.hDevice == IntPtr.Zero) return;
-
+        if (header.dwType != RIM_TYPEMOUSE) return;
         var mouse = buffer + headerSize;
         var flags = *(ushort*)mouse;
-        if ((flags & MOUSE_MOVE_ABSOLUTE) != 0) return; // pens and remote sessions report positions
+        // RAWINPUTHEADER.hDevice can be zero for a precision touchpad. In the opt-in mode
+        // accept relative zero-handle reports remotely, but retain the local edge filter.
+        if (!AcceptRelativeRawMouse(flags, header.hDevice, remoteRaw)) return;
         var dx = *(int*)(mouse + 12);
         var dy = *(int*)(mouse + 16);
-        if (dx != 0 || dy != 0) LocalPointerMoved?.Invoke(dx, dy, _localButtons != MouseButtons.None);
+        if (dx == 0 && dy == 0) return;
+        if (remoteRaw)
+        {
+            if (_passThrough) return;
+            _rawRemoteMoves++;
+            if (header.hDevice == IntPtr.Zero) _rawRemoteNullDeviceMoves++;
+            _rawRemoteMaxDelta = Math.Max(_rawRemoteMaxDelta, Math.Max(Math.Abs((long)dx), Math.Abs((long)dy)));
+            MouseReport?.Invoke(_buttons, dx, dy, 0);
+            TrackGesture(dx, dy);
+        }
+        else if (_passThrough)
+            LocalPointerMoved?.Invoke(dx, dy, _localButtons != MouseButtons.None);
+    }
+
+    internal static bool AcceptRelativeRawMouse(ushort flags, IntPtr device, bool remoteRaw)
+    {
+        return (flags & MOUSE_MOVE_ABSOLUTE) == 0 && (remoteRaw || device != IntPtr.Zero);
     }
 
     internal static bool IsAltGrPhantomControl(int virtualKey, uint scanCode) =>
