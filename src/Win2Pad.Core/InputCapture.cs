@@ -44,6 +44,7 @@ public sealed class InputCapture : IDisposable
     private bool _rawMouseRegistered;
     private long _rawRemoteMoves, _rawRemoteNullDeviceMoves, _hookRemoteMoves;
     private long _rawRemoteMaxDelta;
+    private long _hookWheelEvents, _windowWheelEvents, _wheelSteps;
     private int _centerX, _centerY;
     private int _keyboardEvents, _mouseEvents, _rearms;
     private bool _switchLatched;
@@ -75,6 +76,7 @@ public sealed class InputCapture : IDisposable
     public event Action<MouseButtons, int, int, int>? MouseReport;
     public event Action? SwitchHostRequested;
     public event Action? StopRequested;
+    public event Action? PassThroughChanged;
     public event Action<string>? Log;
 
     public bool IsRunning => _running;
@@ -110,6 +112,7 @@ public sealed class InputCapture : IDisposable
         // being performed, and local deltas need a fresh reference point either way.
         _gesture?.Reset();
         _haveLocalPoint = false;
+        PassThroughChanged?.Invoke();
     }
 
     /// <summary>
@@ -541,10 +544,8 @@ public sealed class InputCapture : IDisposable
                 break;
 
             case WM_MOUSEWHEEL:
-                // High-resolution wheels and touchpads can report less than WHEEL_DELTA.
-                var delta = (short)((data.mouseData >> 16) & 0xFFFF);
-                var notches = _verticalWheel.Add(delta);
-                if (notches != 0) MouseReport?.Invoke(_buttons, 0, 0, notches);
+                Interlocked.Increment(ref _hookWheelEvents);
+                ForwardVerticalWheel((short)((data.mouseData >> 16) & 0xFFFF));
                 break;
         }
 
@@ -570,6 +571,25 @@ public sealed class InputCapture : IDisposable
             Log?.Invoke($"  [raw] could not register for raw mouse input (err {Marshal.GetLastWin32Error()}); using legacy pointer motion");
         return window;
     }
+
+    /// <summary>Receives wheel messages delivered directly to the desktop capture window.</summary>
+    public void ForwardWindowWheel(short delta)
+    {
+        if (!_running || _passThrough) return;
+        Interlocked.Increment(ref _windowWheelEvents);
+        ForwardVerticalWheel(delta);
+    }
+
+    private void ForwardVerticalWheel(short delta)
+    {
+        if (_passThrough) return;
+        var steps = _verticalWheel.Add(delta);
+        if (steps == 0 || _passThrough) return;
+        Interlocked.Add(ref _wheelSteps, Math.Abs(steps));
+        MouseReport?.Invoke(_buttons, 0, 0, steps);
+    }
+
+    public string WheelDiagnostics => $"hook wheel events={Interlocked.Read(ref _hookWheelEvents)}; window wheel events={Interlocked.Read(ref _windowWheelEvents)}; absolute wheel steps={Interlocked.Read(ref _wheelSteps)}";
 
     private unsafe void HandleRawInput(IntPtr handle)
     {
