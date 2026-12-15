@@ -38,6 +38,7 @@ public sealed class InputCapture : IDisposable
     private uint _threadId;
     private MouseButtons _buttons;
     private MouseButtons _localButtons;
+    private readonly WheelDeltaAccumulator _verticalWheel = new();
     private int _centerX, _centerY;
     private int _keyboardEvents, _mouseEvents, _rearms;
     private bool _switchLatched;
@@ -98,6 +99,7 @@ public sealed class InputCapture : IDisposable
     {
         if (_passThrough == value) return;
         _passThrough = value;
+        _verticalWheel.Reset();
         if (!value && _running) SetCursorPos(_centerX, _centerY);
         // A target change invalidates gesture state: the shake that caused it is usually still
         // being performed, and local deltas need a fresh reference point either way.
@@ -128,6 +130,7 @@ public sealed class InputCapture : IDisposable
     public void Start()
     {
         if (_running) return;
+        _verticalWheel.Reset();
         _running = true;
 
         // The hook reports physical pixels, but GetSystemMetrics/SetCursorPos are virtualised for a
@@ -526,7 +529,9 @@ public sealed class InputCapture : IDisposable
                 break;
 
             case WM_MOUSEWHEEL:
-                var notches = (short)((data.mouseData >> 16) & 0xFFFF) / 120;
+                // High-resolution wheels and touchpads can report less than WHEEL_DELTA.
+                var delta = (short)((data.mouseData >> 16) & 0xFFFF);
+                var notches = _verticalWheel.Add(delta);
                 if (notches != 0) MouseReport?.Invoke(_buttons, 0, 0, notches);
                 break;
         }
