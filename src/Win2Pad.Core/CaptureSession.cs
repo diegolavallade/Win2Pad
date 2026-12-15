@@ -15,7 +15,7 @@ public static class CaptureSession
     internal readonly record struct InputReport(Queued Kind,
         KeyModifiers Modifiers = KeyModifiers.None, byte[]? Usages = null,
         MouseButtons Buttons = MouseButtons.None, int Dx = 0, int Dy = 0, int Wheel = 0,
-        IReadOnlyList<PinMove>? Moves = null, ushort Consumer = 0);
+        IReadOnlyList<PinMove>? Moves = null, ushort Consumer = 0, int HorizontalWheel = 0);
 
     internal sealed class ReportQueue
     {
@@ -33,13 +33,17 @@ public static class CaptureSession
 
         public void EnqueueConsumer(ushort usage) => _ordered.Enqueue(new(Queued.Consumer, Consumer: usage));
 
-        public void EnqueueMouse(MouseButtons buttons, int dx, int dy, int wheel)
+        public void EnqueueMouse(MouseButtons buttons, int dx, int dy, int wheel) =>
+            EnqueueMouse(buttons, dx, dy, wheel, 0);
+
+        public void EnqueueMouse(MouseButtons buttons, int dx, int dy, int wheel, int horizontalWheel)
         {
             lock (_mouseLock)
             {
                 var pending = _pendingMouse.GetValueOrDefault();
                 _pendingMouse = new(Queued.MouseReport, Buttons: buttons,
-                    Dx: pending.Dx + dx, Dy: pending.Dy + dy, Wheel: pending.Wheel + wheel);
+                    Dx: pending.Dx + dx, Dy: pending.Dy + dy, Wheel: pending.Wheel + wheel,
+                    HorizontalWheel: pending.HorizontalWheel + horizontalWheel);
             }
         }
 
@@ -203,7 +207,7 @@ public static class CaptureSession
                         if (key.Kind == Queued.MouseReport)
                         {
                             var sendStarted = clock.ElapsedMilliseconds;
-                            await peripheral.SendMouseAsync(key.Buttons, key.Dx, key.Dy, key.Wheel);
+                            await peripheral.SendMouseAsync(key.Buttons, key.Dx, key.Dy, key.Wheel, key.HorizontalWheel);
                             var sendFinished = clock.ElapsedMilliseconds;
                             timing.Record(sendStarted, sendFinished, key.Dx, key.Dy, PointerIntervalMs());
                             lastMouseSend = pacedFromStart ? sendStarted : sendFinished;
@@ -285,7 +289,7 @@ public static class CaptureSession
 
                     {
                         var started = clock.ElapsedMilliseconds;
-                        await peripheral.SendMouseAsync(mouse.Buttons, mouse.Dx, mouse.Dy, mouse.Wheel);
+                        await peripheral.SendMouseAsync(mouse.Buttons, mouse.Dx, mouse.Dy, mouse.Wheel, mouse.HorizontalWheel);
                         var finished = clock.ElapsedMilliseconds;
                         timing.Record(started, finished, mouse.Dx, mouse.Dy, interval);
                         lastMouseSend = pacedFromStart ? started : finished;
@@ -332,6 +336,11 @@ public static class CaptureSession
                 carryY -= dy;
             }
             reports.EnqueueMouse(buttons, dx, dy, wheel);
+            Wake();
+        };
+        capture.HorizontalWheelReport += (buttons, steps) =>
+        {
+            reports.EnqueueMouse(buttons, 0, 0, 0, steps);
             Wake();
         };
         capture.LocalPointerMoved += (dx, dy, buttonsHeld) =>

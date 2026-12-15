@@ -43,9 +43,9 @@ public class HidReportsTests
     }
 
     [Fact]
-    public void Mouse_report_is_six_bytes()
+    public void Mouse_report_is_seven_bytes()
     {
-        Assert.Equal(6, HidReports.Mouse(MouseButtons.None, 0, 0, 0).Length);
+        Assert.Equal(7, HidReports.Mouse(MouseButtons.None, 0, 0, 0).Length);
     }
 
     [Theory]
