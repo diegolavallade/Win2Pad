@@ -89,7 +89,8 @@ public static class CaptureSession
         bool verbose,
         Func<int> mouseIntervalMs,
         bool stopEndsSession,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<InputCapture>? onCaptureStarted = null)
     {
         using var capture = new InputCapture { Verbose = verbose };
         var stopped = new TaskCompletionSource();
@@ -137,6 +138,9 @@ public static class CaptureSession
         // queue so they take effect only after the key-release report has gone to the old host.
         var reports = new ReportQueue();
         var sent = 0;
+        var pacedFromStart = Environment.GetEnvironmentVariable("WIN2PAD_POINTER_START_PACING") == "1";
+        var intervalOverride = PointerTiming.ExperimentInterval(Environment.GetEnvironmentVariable("WIN2PAD_POINTER_INTERVAL_MS"));
+        var timing = new PointerTiming();
 
         // The radio interleaves connection events across every subscribed link, so a second host
         // starves the one we are notifying even when it receives nothing. Broadcast pays again on
@@ -146,6 +150,9 @@ public static class CaptureSession
             var hostIntervalMs = peripheral.MouseReportIntervalMs(mouseIntervalMs());
             var links = Math.Max(1, peripheral.SubscribedMouseClients);
             var broadcasting = peripheral.SelectedHostId is null && !peripheral.IsLocalTarget;
+            // Override only a single selected tablet, never a broadcast or a multi-link radio.
+            if (!broadcasting && !peripheral.IsLocalTarget && links == 1 && intervalOverride is { } value)
+                return value;
             return broadcasting ? hostIntervalMs * 2 * links : hostIntervalMs;
         }
 
@@ -195,8 +202,11 @@ public static class CaptureSession
                     {
                         if (key.Kind == Queued.MouseReport)
                         {
+                            var sendStarted = clock.ElapsedMilliseconds;
                             await peripheral.SendMouseAsync(key.Buttons, key.Dx, key.Dy, key.Wheel);
-                            lastMouseSend = clock.ElapsedMilliseconds;
+                            var sendFinished = clock.ElapsedMilliseconds;
+                            timing.Record(sendStarted, sendFinished, key.Dx, key.Dy, PointerIntervalMs());
+                            lastMouseSend = pacedFromStart ? sendStarted : sendFinished;
                             Interlocked.Increment(ref sent);
                             await TrackSentAsync(key);
                             continue;
@@ -276,8 +286,10 @@ public static class CaptureSession
                     {
                         var started = clock.ElapsedMilliseconds;
                         await peripheral.SendMouseAsync(mouse.Buttons, mouse.Dx, mouse.Dy, mouse.Wheel);
-                        lastMouseSend = clock.ElapsedMilliseconds;
-                        if (verbose && sent < 40) log($"  [pump] mouse notify #{sent} ({mouse.Dx},{mouse.Dy}) took {lastMouseSend - started} ms");
+                        var finished = clock.ElapsedMilliseconds;
+                        timing.Record(started, finished, mouse.Dx, mouse.Dy, interval);
+                        lastMouseSend = pacedFromStart ? started : finished;
+                        if (verbose && sent < 40) log($"  [pump] mouse notify #{sent} ({mouse.Dx},{mouse.Dy}) took {finished - started} ms");
                         Interlocked.Increment(ref sent);
                         await TrackSentAsync(mouse);
                     }
@@ -375,6 +387,7 @@ public static class CaptureSession
                 : "  capturing - Ctrl+Alt+Q returns input to this PC.");
 
             capture.Start();
+            onCaptureStarted?.Invoke(capture);
             await stopped.Task;
         }
         finally
@@ -388,6 +401,13 @@ public static class CaptureSession
         pumpCancellation.Cancel();
         try { await pump; } catch (OperationCanceledException) { }
         await peripheral.ReleaseKeysAsync();
+        var summary = $"start-to-start={pacedFromStart}; override={intervalOverride?.ToString() ?? "none"}; {timing}; {capture.WheelDiagnostics}";
+        log($"  [pointer timing] {summary}");
+        if (Environment.GetEnvironmentVariable("WIN2PAD_INPUT_TIMING") == "1")
+        {
+            try { File.WriteAllText(AppPaths.InLogs($"pointer-pacing-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.log"), summary); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { log($"  [pointer timing] {ex.Message}"); }
+        }
         log($"  capture stopped. keyboard events={capture.KeyboardEvents}, mouse events={capture.MouseEvents}, reports sent={sent}");
         return sent;
     }

@@ -20,6 +20,8 @@ public sealed class PeripheralService : INotifyPropertyChanged
 
     private HidPeripheral? _peripheral;
     private CancellationTokenSource? _captureCancellation;
+    private Win2Pad.App.Views.ScrollCaptureWindow? _scrollWindow;
+    private InputCapture? _scrollCapture;
     private readonly DispatcherTimer _poll;
     private readonly Dispatcher _dispatcher = Application.Current.Dispatcher;
 
@@ -408,7 +410,7 @@ public sealed class PeripheralService : INotifyPropertyChanged
             try
             {
                 await CaptureSession.RunAsync(peripheral, Append, verbose: false, () => PointerIntervalMs,
-                    stopEndsSession: false, token);
+                    stopEndsSession: false, token, OnCaptureStarted);
             }
             catch (Exception ex)
             {
@@ -418,6 +420,7 @@ public sealed class PeripheralService : INotifyPropertyChanged
             {
                 await _dispatcher.InvokeAsync(() =>
                 {
+                    CloseScrollCapture();
                     IsCapturing = false;
                     SyncTargetState();
                     SyncSelection();
@@ -426,6 +429,49 @@ public sealed class PeripheralService : INotifyPropertyChanged
         });
 
         await Task.CompletedTask;
+    }
+
+    private void OnCaptureStarted(InputCapture capture)
+    {
+        if (Environment.GetEnvironmentVariable("WIN2PAD_SCROLL_OVERLAY") != "1") return;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (!IsCapturing || !capture.IsRunning) return;
+            _scrollCapture = capture;
+            capture.PassThroughChanged += ScheduleScrollCapture;
+            SyncScrollCapture();
+        });
+    }
+
+    private void ScheduleScrollCapture() => _dispatcher.BeginInvoke(SyncScrollCapture);
+
+    private void SyncScrollCapture()
+    {
+        if (_scrollCapture is not { IsRunning: true, PassThrough: false } capture)
+        {
+            _scrollWindow?.HideCapture();
+            return;
+        }
+        try
+        {
+            _scrollWindow ??= new Win2Pad.App.Views.ScrollCaptureWindow(capture.ForwardWindowWheel,
+                () => _peripheral?.SelectLocal());
+            _scrollWindow.ShowCapture();
+        }
+        catch (Exception ex)
+        {
+            Append($"[scroll overlay] {ex.Message}");
+            _scrollWindow?.HideCapture();
+        }
+    }
+
+    private void CloseScrollCapture()
+    {
+        if (_scrollCapture is not null) _scrollCapture.PassThroughChanged -= ScheduleScrollCapture;
+        _scrollCapture = null;
+        _scrollWindow?.HideCapture();
+        _scrollWindow?.Dispose();
+        _scrollWindow = null;
     }
 
     public async Task StopCaptureAsync()
